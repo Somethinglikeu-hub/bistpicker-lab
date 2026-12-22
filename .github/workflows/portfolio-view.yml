@@ -19,3 +19,6 @@ jobs:
           node --check v2/app.js
           node --check v2/sw.js
           node tests/portfolio-view.mjs
+          node tests/snapshot-startup-check.mjs
+          node tests/snapshot-startup-check.mjs ../v2/app.js
+          python tests/database-check.py
