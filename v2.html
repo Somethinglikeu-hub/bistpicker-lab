@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BistPicker Lab</title>
-<link rel="manifest" href="manifest.json">
+
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <meta name="theme-color" content="#0d1117">
 <style>
@@ -32,12 +32,13 @@ footer{margin-top:18px;font-size:.7rem;color:#484f58;text-align:center}
 </head>
 <body>
 <h1>BistPicker LAB <span class="badge">YENİ MOTOR v2</span></h1>
+<p id="source" role="status">Veri yükleniyor…</p>
 <div class="sub">Deneme reposu — ana sistemden bağımsız | Veri kaynağı: engine_v2_state.json</div>
 
 <div class="card">
   <div>Rejim durumu (XU100 vs 200MA): <span id="regime" class="regime on">—</span></div>
   <div style="font-size:.75rem;color:#8b949e;margin-top:2px">Pozisyon: <span id="exposure">—</span></div>
-  <div style="font-size:.75rem;color:#8b949e">Son rebalans: <span id="rebal">—</span> · Sonraki: ay sonu yeni skor</div>
+  <div style="font-size:.75rem;color:#8b949e">Son rebalans: <span id="rebal">—</span></div>
 </div>
 
 <div class="card">

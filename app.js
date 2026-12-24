@@ -19,7 +19,6 @@ let returnCostSettings = PortfolioCosts.normalizeSettings();
 const V2_BASE = 'https://somethinglikeu-hub.github.io/bistpicker-v2';
 const V2_FALLBACK_BASE = '.'; // public lab hosts local v2 state
 const LIVE_PRICE_FEED_URL = V2_BASE + '/live_prices.json';
-const LIVE_PRICE_FEED_FALLBACK = V2_FALLBACK_BASE + '/live_tickers_v2.json';
 const MANIFEST_URL = V2_BASE + '/manifest.json';
 const MANIFEST_FALLBACK = V2_FALLBACK_BASE + '/manifest_v2.json';
 const MOBILE_SNAPSHOT_URL = V2_BASE + '/mobile_snapshot.db.gz';
@@ -267,15 +266,17 @@ if ('serviceWorker' in navigator) {
 // 2. IndexedDB Snapshot Storage
 // ==========================================================================
 
-const IDB_NAME = 'BistPickerCache';
+const IDB_NAME = 'BistPickerLabMainCache';
 const IDB_VERSION = 3;
 const STORE_NAME = 'snapshots';
 const LEGACY_USER_STORE_NAME = 'user-data';
-const RETURN_COST_SETTINGS_KEY = 'bp_return_cost_settings_v1';
+const RETURN_COST_SETTINGS_KEY = 'LabMain_return_cost_settings_v1';
 
 function openIDB() {
   return new Promise((resolve, reject) => {
+    let timedOut = false;
     const timeout = setTimeout(() => {
+      timedOut = true;
       reject(new Error('IndexedDB open timeout (iOS Safari workaround)'));
     }, 10000);
 
@@ -292,7 +293,8 @@ function openIDB() {
       };
       request.onsuccess = (e) => {
         clearTimeout(timeout);
-        resolve(e.target.result);
+        if (timedOut) e.target.result.close();
+        else resolve(e.target.result);
       };
       request.onerror = (e) => {
         clearTimeout(timeout);
@@ -305,51 +307,32 @@ function openIDB() {
   });
 }
 
+async function snapshotTransaction(mode, operation) {
+  const db = await openIDB();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, mode);
+      tx.onabort = () => reject(tx.error || new Error('Snapshot transaction aborted'));
+      const request = operation(tx.objectStore(STORE_NAME));
+      // A put can succeed while its transaction still fails, e.g. on quota.
+      tx.oncomplete = () => resolve(request.result);
+    });
+  } finally {
+    db.close();
+  }
+}
+
 async function getCachedSnapshot() {
   try {
-    const db = await openIDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.get(1);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(req.error);
-    });
+    return await snapshotTransaction('readonly', store => store.get(1)) || null;
   } catch (err) {
     console.warn('[DB] IndexedDB load failed:', err);
     return null;
   }
 }
 
-async function setCachedSnapshot(data) {
-  try {
-    const db = await openIDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.put({ id: 1, ...data });
-      req.onsuccess = () => resolve(true);
-      req.onerror = () => reject(req.error);
-    });
-  } catch (err) {
-    console.error('[DB] IndexedDB save failed:', err);
-    throw err;
-  }
-}
-
-async function deleteCachedSnapshot() {
-  try {
-    const db = await openIDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const req = tx.objectStore(STORE_NAME).delete(1);
-      req.onsuccess = () => resolve(true);
-      req.onerror = () => reject(req.error);
-    });
-  } catch (err) {
-    console.warn('[DB] IndexedDB cleanup failed:', err);
-    return false;
-  }
+function setCachedSnapshot(data) {
+  return snapshotTransaction('readwrite', store => store.put({ id: 1, ...data }));
 }
 
 function loadReturnCostSettings() {
@@ -488,50 +471,44 @@ async function sha256Hex(arrayBuffer) {
 // ==========================================================================
 
 async function fetchWithProgress(url, onProgress, options = {}) {
-  const { timeout = 180000 } = options;
+  const { timeout = 180000, expectedSize, ...fetchOptions } = options;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeout);
 
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
+    const response = await fetch(url, { ...fetchOptions, signal: controller.signal });
     if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
 
-    const contentLength = response.headers.get('content-length');
-    const total = contentLength ? parseInt(contentLength, 10) : 0;
-    
-    if (total === 0) {
-      console.warn('[Fetch] Content-Length is missing, fallback to buffered ArrayBuffer');
-      const buf = await response.arrayBuffer();
-      return buf;
-    }
-
-    if (!response.body?.getReader) {
-      console.warn('[Fetch] Streaming response unsupported, using buffered download');
+    // Content-Length may be absent or describe a different transfer encoding.
+    // Bound the allocation even if the manifest is malformed.
+    if (!response.body?.getReader || !Number.isSafeInteger(expectedSize) ||
+        expectedSize <= 0 || expectedSize > 64 * 1024 * 1024) {
       const buf = await response.arrayBuffer();
       onProgress(100);
       return buf;
     }
 
     const reader = response.body.getReader();
+    const result = new Uint8Array(expectedSize);
     let loaded = 0;
-    const chunks = [];
-
+    let lastPercent = -1;
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      chunks.push(value);
-      loaded += value.length;
-      
-      const percent = Math.max(0, Math.min(100, Math.round((loaded / total) * 100)));
-      onProgress(percent);
+      if (loaded + value.byteLength > expectedSize) {
+        controller.abort();
+        throw new Error('Snapshot boyutu manifest değerini aşıyor.');
+      }
+      result.set(value, loaded);
+      loaded += value.byteLength;
+      const percent = Math.floor(loaded * 100 / expectedSize);
+      if (percent !== lastPercent) {
+        onProgress(percent);
+        lastPercent = percent;
+      }
     }
-
-    // Combine chunks
-    const result = new Uint8Array(loaded);
-    let offset = 0;
-    for (const chunk of chunks) {
-      result.set(chunk, offset);
-      offset += chunk.length;
+    if (loaded !== expectedSize) {
+      throw new Error(`Snapshot boyutu uyuşmuyor (${loaded}/${expectedSize}).`);
     }
     return result.buffer;
   } finally {
@@ -540,28 +517,28 @@ async function fetchWithProgress(url, onProgress, options = {}) {
 }
 
 async function downloadSnapshot(manifest, onProgress) {
-  // Use manifest's own snapshot.url if present, else V2_BASE
-  const baseUrl = manifest.snapshot.url ? manifest.snapshot.url.split('/').slice(0,-1).join('/') : V2_BASE;
-  const fname = manifest.snapshot.filename;
-  let downloadUrl = `${V2_BASE}/${fname}?t=${Date.now()}`;
-  if (manifest.snapshot.url) downloadUrl = `${manifest.snapshot.url}?t=${Date.now()}`;
+  const localUrl = `${V2_FALLBACK_BASE}/${manifest.snapshot.filename}`;
+  const primary = manifest.snapshot.url || `${V2_BASE}/${manifest.snapshot.filename}`;
   let arrayBuffer;
   try {
-    arrayBuffer = await fetchWithProgress(downloadUrl, onProgress);
-  } catch (e) {
-    console.warn('[DB] Primary snapshot download failed, trying fallback:', e.message);
-    const fbUrl = `./${fname}?t=${Date.now()}`;
-    arrayBuffer = await fetchWithProgress(fbUrl, onProgress);
+    arrayBuffer = await fetchWithProgress(`${primary}?t=${Date.now()}`, onProgress, {
+      expectedSize: Number(manifest.snapshot.size_bytes)
+    });
+  } catch (error) {
+    if (new URL(primary, location.href).href === new URL(localUrl, location.href).href) throw error;
+    arrayBuffer = await fetchWithProgress(`${localUrl}?t=${Date.now()}`, onProgress, {
+      expectedSize: Number(manifest.snapshot.size_bytes)
+    });
   }
 
-  if (arrayBuffer.byteLength !== manifest.snapshot.size_bytes) {
+  if (arrayBuffer.byteLength !== Number(manifest.snapshot.size_bytes)) {
     throw new Error(
       `Snapshot boyutu uyuşmuyor (${arrayBuffer.byteLength}/${manifest.snapshot.size_bytes}).`
     );
   }
 
   const actualHash = await sha256Hex(arrayBuffer);
-  if (actualHash && actualHash !== manifest.snapshot.sha256) {
+  if (actualHash && actualHash !== manifest.snapshot.sha256.toLowerCase()) {
     throw new Error('Snapshot bütünlük kontrolü başarısız (SHA-256 uyuşmuyor).');
   }
 
@@ -667,27 +644,12 @@ async function refreshLivePrices() {
     LIVE_PRICE_REQUEST_TIMEOUT_MS
   );
   try {
-    let response = null;
-    try {
-      response = await fetch(`${LIVE_PRICE_FEED_URL}?t=${Date.now()}`, {
-        cache: 'no-store',
-        signal: controller.signal
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    } catch (e1) {
-      console.warn('[Price] Primary feed failed:', e1.message, 'trying fallback');
-      response = await fetch(`${LIVE_PRICE_FEED_FALLBACK}?t=${Date.now()}`, {
-        cache: 'no-store',
-        signal: controller.signal
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status} fallback`);
-    }
+    // A ticker list has no quote metadata and cannot replace a price feed.
+    const response = await fetch(`${LIVE_PRICE_FEED_URL}?t=${Date.now()}`, {
       cache: 'no-store',
       signal: controller.signal
     });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const feed = validateLivePriceFeed(await response.json());
     window.liveFeedGeneratedAt = feed.generated_at || null;
     const nextPrices = { ...window.snapshotPrices };
@@ -1596,7 +1558,7 @@ function computeRebalanceDecisions(positions) {
 }
 
 // --- Trade-day checklist card (rotation day only) -------------------------
-function tradeDoneKey(rotationDate) { return `bp_trade_done_${rotationDate}`; }
+function tradeDoneKey(rotationDate) { return `LabMain_trade_done_${rotationDate}`; }
 
 function loadTradeDone(rotationDate) {
   try { return new Set(JSON.parse(localStorage.getItem(tradeDoneKey(rotationDate)) || '[]')); }
@@ -2880,6 +2842,34 @@ function renderBacktestAreaChart(points) {
 // 10. Application Launch Sequence (Robust Load + Failsafe Timer)
 // ==========================================================================
 
+async function fetchSnapshotManifest() {
+  for (const url of [MANIFEST_URL, MANIFEST_FALLBACK]) {
+    try {
+      const res = await fetch(url + '?t=' + Date.now(), {
+        cache: 'no-store', signal: AbortSignal.timeout?.(12000)
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return validateSnapshotManifest(await res.json());
+    } catch (error) {
+      console.warn('[DB] Manifest unavailable:', url, error.message);
+    }
+  }
+  return null;
+}
+
+function openSnapshotDatabase(SQL, bytes) {
+  if (!bytes?.byteLength) throw new Error('Snapshot verisi boş.');
+  const db = new SQL.Database(bytes);
+  try {
+    // SQLite can defer reading the file header and schema until the first query.
+    db.exec('SELECT ticker FROM open_positions LIMIT 0');
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 async function initApp() {
   console.log('[BIST] Application init sequence started...');
   const statusEl = document.getElementById('splash-status');
@@ -2899,45 +2889,16 @@ async function initApp() {
     statusEl.textContent = '🔍 Manifest bilgileri sorgulanıyor...';
     progressFill.style.width = '10%';
     
-    let manifest = null;
-    try {
-      let res = await fetch(MANIFEST_URL + '?t=' + Date.now(), { cache: 'no-store' });
-      if (!res.ok) {
-        console.warn('[DB] Primary manifest failed HTTP', res.status, 'trying fallback');
-        res = await fetch(MANIFEST_FALLBACK + '?t=' + Date.now(), { cache: 'no-store' });
-      }
-      if (res.ok) {
-        manifest = validateSnapshotManifest(await res.json());
-        window.feedManifest = manifest;
-        window.feedBacktestAudit = manifest.backtest_audit || null;
-        console.log('[DB] Live manifest found:', manifest.snapshot_version);
-      } else {
-        console.warn('[DB] Live manifest request failed with HTTP', res.status);
-      }
-    } catch(e) {
-      console.warn('[DB] Could not query live manifest:', e.message);
-      // try fallback on exception
-      try {
-        const r2 = await fetch(MANIFEST_FALLBACK + '?t=' + Date.now(), { cache: 'no-store' });
-        if (r2.ok) {
-          manifest = validateSnapshotManifest(await r2.json());
-          window.feedManifest = manifest;
-          console.log('[DB] Fallback manifest found:', manifest.snapshot_version);
-        }
-      } catch(e2) {
-        console.warn('[DB] Fallback manifest also failed:', e2.message);
-      }
-    }
-
-    statusEl.textContent = '🗃️ Önbellek kontrol ediliyor...';
+    const [manifest, cached, SQL] = await Promise.all([
+      fetchSnapshotManifest(),
+      getCachedSnapshot(),
+      initSqlJs({ locateFile: filename => `./vendor/${filename}?v=26` })
+    ]);
     progressFill.style.width = '20%';
-    const cached = await getCachedSnapshot();
-    if (!window.feedBacktestAudit && cached?.backtest_audit) {
-      window.feedBacktestAudit = cached.backtest_audit;
-    }
 
     let rawBytes = null;
-    let snapshotSource = "";
+    let fallback = false;
+    let opened = null;
     const showDownloadProgress = (percent) => {
       progressFill.style.width = `${20 + percent * 0.4}%`;
       statusEl.textContent = `⬇️ İndiriliyor: %${percent}...`;
@@ -2950,6 +2911,7 @@ async function initApp() {
           db_blob: rawBytes,
           sha256: manifest.snapshot.sha256,
           exported_at: manifest.exported_at,
+          manifest,
           snapshot_version: manifest.snapshot_version,
           backtest_audit: manifest.backtest_audit || null
         });
@@ -2958,61 +2920,47 @@ async function initApp() {
       }
     };
 
-    if (cached && manifest && cached.sha256 === manifest.snapshot.sha256) {
+    if (cached?.db_blob && (!manifest || cached.sha256 === manifest.snapshot.sha256)) {
       statusEl.textContent = '📦 Önbellekteki veriler yükleniyor...';
       progressFill.style.width = '50%';
-      rawBytes = cached.db_blob;
-      snapshotSource = 'cache-current';
-    } else if (!manifest && cached?.db_blob) {
-      statusEl.textContent = '📴 Çevrimdışı Mod: Önbellekteki veriler yükleniyor...';
-      progressFill.style.width = '50%';
-      rawBytes = cached.db_blob;
-      snapshotSource = 'cache-offline';
-    } else {
+      try {
+        rawBytes = cached.db_blob;
+        opened = openSnapshotDatabase(SQL, rawBytes);
+        fallback = !manifest;
+      } catch (error) {
+        if (!manifest) throw error;
+        console.warn('[DB] Invalid cached database, downloading a clean copy:', error);
+      }
+      if (opened && manifest && !cached.manifest) await persistDownloadedSnapshot();
+    }
+
+    if (!opened) {
       if (!manifest) {
         throw new Error('Canlı manifest alınamadı ve önbellekte kayıtlı veri bulunmuyor!');
       }
-
-      statusEl.textContent = '⬇️ Güncel veritabanı indiriliyor (~10MB)...';
+      statusEl.textContent = '⬇️ Güncel veritabanı indiriliyor...';
       try {
         rawBytes = await downloadSnapshot(manifest, showDownloadProgress);
-        snapshotSource = 'download';
-        await persistDownloadedSnapshot();
-      } catch (downloadError) {
-        if (!cached?.db_blob) throw downloadError;
-        console.warn('[DB] Latest snapshot download failed; using last valid cache:', downloadError);
-        statusEl.textContent = '📴 Güncel veri alınamadı; son kayıtlı veriler açılıyor...';
-        progressFill.style.width = '60%';
-        rawBytes = cached.db_blob;
-        snapshotSource = 'cache-stale';
+        opened = openSnapshotDatabase(SQL, rawBytes);
+      } catch (error) {
+        // Only retry a different, older cache. Never pair it with new metadata.
+        if (!cached?.db_blob || cached.sha256 === manifest.snapshot.sha256) throw error;
+        console.warn('[DB] New snapshot unavailable, opening previous snapshot:', error);
+        opened = openSnapshotDatabase(SQL, cached.db_blob);
+        fallback = true;
       }
+      if (!fallback) await persistDownloadedSnapshot();
     }
 
-    statusEl.textContent = '⚙️ SQL veritabanı motoru başlatılıyor...';
-    progressFill.style.width = '90%';
-    
-    const SQL = await initSqlJs({
-      locateFile: filename => `./vendor/${filename}?v=24`
-    });
-
-    try {
-      dbInstance = new SQL.Database(rawBytes);
-    } catch (databaseError) {
-      const canRecoverFromNetwork = manifest && snapshotSource.startsWith('cache');
-      if (!canRecoverFromNetwork) throw databaseError;
-
-      console.warn('[DB] Cached snapshot is invalid; downloading a clean copy.', databaseError);
-      await deleteCachedSnapshot();
-      statusEl.textContent = '🔄 Önbellek bozuk; temiz snapshot indiriliyor...';
-      rawBytes = await downloadSnapshot(manifest, showDownloadProgress);
-      snapshotSource = 'download-recovery';
-      await persistDownloadedSnapshot();
-      dbInstance = new SQL.Database(rawBytes);
-    }
+    dbInstance = opened;
     progressFill.style.width = '100%';
     
     clearTimeout(slowLoadTimer);
     console.log('[DB] SQL.Database initialization completed successfully!');
+
+    window.snapshotFallback = fallback;
+    window.feedManifest = window.snapshotFallback ? cached?.manifest ?? null : manifest;
+    window.feedBacktestAudit = window.feedManifest?.backtest_audit ?? (window.snapshotFallback ? cached?.backtest_audit : null);
 
     returnCostSettings = loadReturnCostSettings();
     refreshReturnCostUi();
