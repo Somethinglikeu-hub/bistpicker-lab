@@ -42,16 +42,31 @@ assert.equal(portfolio(live, live).positions.length, live.positions.length);
 assert.throws(() => portfolio({ ...live, data_date: '2000-01-01' }, live));
 assert.throws(() => portfolio({ ...live, data_status: 'motor_fallback' }, live));
 assert.equal(portfolio({ ...live, unrelated: true }, live).unrelated, undefined);
-const roots = ['', 'v2/'];
-const ids = new Set();
-const caches = new Set();
-for (const root of roots) {
-  const src = readFileSync(root + 'app.js', 'utf8');
-  const sw = readFileSync(root + 'sw.js', 'utf8');
-  ids.add(src.match(/const IDB_NAME = '([^']+)'/)[1]);
-  caches.add(sw.match(/const CACHE_NAME = '([^']+)'/)[1]);
-  assert.ok(!src.includes("'BistPickerCache'"));
-  assert.ok(sw.includes('key.startsWith('));
+// The pages are retired. Every entry has to open the app, and must leave the caches of other apps alone.
+for (const page of ['index.html', 'v2.html', 'v2/index.html']) {
+  assert.ok(readFileSync(page, 'utf8').includes("location.replace('/MobileInv-feed/')"));
 }
-assert.equal(ids.size, 2);
-assert.equal(caches.size, 2);
+for (const file of ['sw.js', 'v2/sw.js']) {
+  const on = {};
+  const kept = new Set(['bist-lab-main-shell-v26', 'bist-picker-shell-v29']);
+  const opened = [];
+  runInNewContext(readFileSync(file, 'utf8'), {
+    URL,
+    Response: { redirect: url => url },
+    caches: { keys: async () => [...kept], delete: async key => kept.delete(key) },
+    self: {
+      location: { origin: 'https://example.test' },
+      addEventListener: (name, f) => { on[name] = f; },
+      skipWaiting() {},
+      clients: { claim: async () => {}, matchAll: async () => [{ navigate: async url => opened.push(url) }] }
+    }
+  });
+  let done;
+  on.activate({ waitUntil: p => { done = p; } });
+  await done;
+  assert.deepEqual([...kept], ['bist-picker-shell-v29']);
+  assert.deepEqual(opened, ['https://example.test/MobileInv-feed/']);
+  let answer;
+  on.fetch({ request: { mode: 'navigate' }, respondWith: r => { answer = r; } });
+  assert.equal(answer, 'https://example.test/MobileInv-feed/');
+}
